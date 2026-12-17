@@ -1,6 +1,8 @@
-# Archive-Repos.sh
+# Archive-Repos.sh — v0.333 „larp“
 
 Linux rewrite und Weiterentwicklung des Windows/PowerShell-Konzepts **Repo Archiver**.
+
+Projektstatus: **larp / v0.333** — stabiler Produktivlauf, Mirror-Theme-Dashboard, Delta-Manifeste und Content-Addressed Pack-Dedupe.
 
 Gebaut von **opencode** für **Viki** — 17.12.2026.
 
@@ -19,6 +21,9 @@ Robuste, speicherfreundliche Langzeitarchivierung von Git-Repositories:
 - GitHub Releases (nur `serious`, Token aus `--token`, `GITHUB_TOKEN` oder `~/.config/gh/hosts.yml`)
 - Lockfile gegen parallele Läufe
 - Echte Parallelität mit `-j N`
+- Delta-Manifeste pro Snapshot (`*.manifest.tsv`, `*.delta.tsv`) mit `+/-`-Highlights im HTML
+- Content-addressed Pack-Dedupe über `.dedup/packs/<sha256>` (identische `.pack`-Dateien werden gehardlinkt)
+- Dashboard im Mirror/Cyber-Theming inkl. Version `v0.333`
 
 ## Modi
 

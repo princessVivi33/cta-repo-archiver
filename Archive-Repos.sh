@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+VERSION="0.333"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/RepoArchive"
 MODE="dry"
@@ -23,6 +24,7 @@ JOBS=1
 
 usage() {
   cat <<EOF
+Repo Archive v$VERSION — larp
 Usage: $(basename "$0") [options]
 
 Options:
@@ -255,6 +257,60 @@ sleep_backoff() {
   sleep "$s"
 }
 
+write_manifest() {
+  local d="$1" name="$2" dir="$d/repo.git"
+  local manifest="$d/$name.manifest.tsv"
+  {
+    printf 'KIND\tOID\tREF\tTYPE\tSUBJECT\tAUTHOR_DATE\n'
+    git_env "$GIT_BIN" -C "$dir" for-each-ref --format='%(objectname) %(refname)' | LC_ALL=C sort | while read -r oid ref; do
+      printf 'REF\t%s\t%s\t%s\t%s\t%s\n' "$oid" "$ref" "$(git_env "$GIT_BIN" -C "$dir" cat-file -t "$oid" 2>/dev/null || true)" "" ""
+    done
+    git_env "$GIT_BIN" -C "$dir" log --all --format='%H%x09%an%x09%aI%x09%s' 2>/dev/null | while IFS=$'\t' read -r oid author date subject; do
+      printf 'COMMIT\t%s\t\tcommit\t%s\t%s\n' "$oid" "$(clean_text "$subject")" "$date"
+    done
+  } > "$manifest.tmp" && mv -f "$manifest.tmp" "$manifest"
+  echo "$manifest"
+}
+
+delta_manifest() {
+  local current="$1" previous="$2" out="$3"
+  [[ -n "$previous" && -f "$previous" ]] || { : > "$out"; return; }
+  python3 - "$previous" "$current" "$out" <<'PY'
+import sys
+def load(p):
+    d={}
+    with open(p,encoding='utf-8',errors='replace') as f:
+        next(f,None)
+        for line in f:
+            parts=line.rstrip('\n').split('\t')
+            if len(parts)>=6: d[(parts[0],parts[1])]=parts
+    return d
+old,new,out=load(sys.argv[1]),load(sys.argv[2]),sys.argv[3]
+added=[v for k,v in new.items() if k not in old]
+removed=[v for k,v in old.items() if k not in new]
+with open(out,'w',encoding='utf-8') as f:
+    f.write('KIND\tOID\tREF\tTYPE\tSUBJECT\tAUTHOR_DATE\n')
+    for r in added: f.write('\t'.join(r[:1]+['+']+r[1:])+'\n')
+    for r in removed: f.write('\t'.join(r[:1]+['-']+r[1:])+'\n')
+print(len(added),len(removed))
+PY
+}
+
+dedupe_packs() {
+  local d="$1" store="$ROOT/.dedup/packs"
+  mkdir -p "$store"
+  local p h
+  while IFS= read -r -d '' p; do
+    h="$(sha256sum "$p" | cut -d' ' -f1)"
+    if [[ ! -f "$store/$h" ]]; then
+      cp -p "$p" "$store/$h.tmp" && mv -f "$store/$h.tmp" "$store/$h"
+    fi
+    if [[ "$p" != "$store/$h" ]] && ! cmp -s "$p" "$store/$h"; then
+      ln -f "$store/$h" "$p" 2>/dev/null || true
+    fi
+  done < <(find "$d/repo.git/objects/pack" -maxdepth 1 -name '*.pack' -type f -print0 2>/dev/null)
+}
+
 get_fingerprint() {
   local dir="$1" head refs
   head="$(git_env "$GIT_BIN" -C "$dir" rev-parse HEAD 2>/dev/null || true)"
@@ -287,8 +343,8 @@ history_last_fp() {
 }
 
 history_append() {
-  local d="$1" ts="$2" fp="$3" file="$4" size="$5"
-  csv_append "$d/snap-history.csv" 'timestamp;fingerprint;file;size_bytes' "$ts;$fp;$file;$size"
+  local d="$1" ts="$2" fp="$3" file="$4" size="$5" manifest="${6:-}" delta="${7:-}"
+  csv_append "$d/snap-history.csv" 'timestamp;fingerprint;file;size_bytes;manifest;delta' "$ts;$fp;$file;$size;$(basename "$manifest");$(basename "$delta")"
 }
 
 snapshot_keep_one_per_bucket() {
@@ -390,7 +446,9 @@ archive_one() {
 
   fp="$(get_fingerprint "$mirror")"
   oldfp="$(history_last_fp "$d")"
-  local snap="" size=0 status="OK"
+  local snap="" size=0 status="OK" name manifest delta="" delta_added=0 delta_removed=0
+  name="snap-$(date +%Y%m%d-%H%M%S)"
+  manifest="$(write_manifest "$d" "$name")"
 
   if [[ $MODE == "serious" && $ok -eq 1 && "$fp" != "$oldfp" ]]; then
     if [[ "$(free_gb)" -lt "$MIN_FREE_GB" ]]; then
@@ -398,10 +456,15 @@ archive_one() {
       status="WARN"
     else
       git_env "$GIT_BIN" -C "$mirror" gc --auto >/dev/null 2>&1 || true
-      snap="$(make_snapshot "$d" "$d" "snap-$(date +%Y%m%d-%H%M%S)" "$host" "$owner" "$repo")"
+      dedupe_packs "$d" >> "$LOG" 2>&1 || true
+      local prev_manifest
+      prev_manifest="$(find "$d" -maxdepth 1 -name 'snap-*.manifest.tsv' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+      delta="$d/$name.delta.tsv"
+      delta_manifest "$manifest" "$prev_manifest" "$delta" >/dev/null 2>&1 || true
+      snap="$(make_snapshot "$d" "$d" "$name" "$host" "$owner" "$repo")"
       if [[ -n "$snap" ]] && "$SZ_BIN" t "$snap" >/dev/null 2>>"$LOG"; then
         size="$(stat -c %s "$snap")"
-        history_append "$d" "$(date -Iseconds)" "$fp" "$(basename "$snap")" "$size"
+        history_append "$d" "$(date -Iseconds)" "$fp" "$(basename "$snap")" "$size" "$manifest" "$delta"
         invoke_retention "$d"
       else
         status="FEHL"
@@ -435,9 +498,9 @@ read_repos() {
 }
 
 generate_html() {
-  python3 - "$ROOT" <<'PY'
+  python3 - "$ROOT" "0.333" <<'PY'
 import os,sys,json,html,datetime,csv
-root=sys.argv[1]
+root,version=sys.argv[1],sys.argv[2]
 rows=[]
 for fn in sorted([f for f in os.listdir(root) if f.startswith('status-') and f.endswith('.csv')]):
     with open(os.path.join(root,fn),encoding='utf-8',errors='replace') as f:
@@ -453,13 +516,52 @@ probs=probs[-200:]
 e=html.escape
 trs=''.join('<tr>'+''.join(f'<td>{e(r.get(k,""))}</td>' for k in ('timestamp','host','owner','repo','status','fingerprint','size_bytes','snapshot','detail'))+'</tr>' for r in rows)
 prs=''.join('<tr>'+''.join(f'<td>{e(r.get(k,""))}</td>' for k in ('timestamp','level','host','owner','repo','detail'))+'</tr>' for r in probs)
-style=':root{color-scheme:dark}body{background:#0d1117;color:#e6edf3;font:14px ui-sans-serif,system-ui;margin:0}header{padding:20px 26px;background:#161b22;border-bottom:1px solid #30363d}h1{margin:0 0 4px;font-size:22px}.mut{color:#8b949e}.wrap{padding:20px 26px;max-width:1500px;margin:auto}table{width:100%;border-collapse:collapse;background:#161b22;border:1px solid #30363d;margin-bottom:24px}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #30363d;white-space:nowrap}th{color:#8b949e;position:sticky;top:0;background:#161b22}.ok{color:#3fb950}.skip{color:#58a6ff}.warn{color:#f0883e}.fehl{color:#f85149}input{padding:8px 10px;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:6px;width:320px;margin-bottom:12px}'
+style='''body{background:#080b12;color:#d7e7f5;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0}
+body:before{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(69,212,255,.03) 0 1px,transparent 1px 4px);z-index:99}
+header{padding:22px 26px;background:linear-gradient(110deg,#0a1622,#0d2430 55%,#120d22);border-bottom:1px solid #2de2e6aa;box-shadow:0 0 30px #2de2e622}
+h1{margin:0;font-size:23px;letter-spacing:.06em;text-shadow:0 0 14px #2de2e688}
+h1 span{color:#2de2e6}.ver{color:#ff3cf8}.mut{color:#7c96ab}
+.wrap{padding:20px 26px;max-width:1600px;margin:auto}
+table{width:100%;border-collapse:collapse;background:#0b1420dd;border:1px solid #1e3a4d;margin-bottom:24px;box-shadow:0 0 18px #00d4ff11}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #163043;white-space:nowrap}
+th{color:#6fe9ff;position:sticky;top:0;background:#0b1420;letter-spacing:.04em}
+tr:hover td{background:#11283b}.ok{color:#40ff9a}.skip{color:#66c8ff}.warn{color:#ffb347}.fehl{color:#ff5277}
+input{padding:8px 10px;background:#0b1420;color:#d7e7f5;border:1px solid #2de2e666;border-radius:4px;width:340px;margin-bottom:12px;box-shadow:0 0 10px #2de2e622}
+.chip{display:inline-block;padding:1px 7px;border:1px solid #2de2e655;border-radius:20px;color:#2de2e6;margin-right:6px}
+.add{color:#40ff9a}.rem{color:#ff5277}.delta{font-size:12px}'''
 def badge(s):
     c = {'OK':'ok','SKIP':'skip','WARN':'warn','FEHL':'fehl'}.get(s,'')
     return f'<span class="{c}">{e(s)}</span>'
-rows_html=''.join('<tr>'+f'<td>{e(r.get("timestamp",""))}</td><td>{e(r.get("host",""))}</td><td>{e(r.get("owner",""))}</td><td>{e(r.get("repo",""))}</td><td>{badge(r.get("status",""))}</td><td class="mut">{e(r.get("fingerprint",""))}</td><td>{e(r.get("size_bytes",""))}</td><td>{e(r.get("snapshot",""))}</td><td class="mut">{e(r.get("detail",""))}</td>'+'</tr>' for r in rows)
+def link_file(name):
+    if not name: return '-'
+    snap=name.rsplit('.',1)[0]
+    host=r.get('host',''); owner=r.get('owner',''); repo=r.get('repo','')
+    from urllib.parse import quote
+    href='snapshots/'+'/'.join(quote(x,safe='') for x in (host,owner,repo,name))
+    return f'<a href="{href}">{e(name)}</a>'
+def delta_cell(r):
+    snap=r.get('snapshot','')
+    if not snap: return '<span class="mut">-</span>'
+    stem=snap.rsplit('.',1)[0]
+    host=r.get('host',''); owner=r.get('owner',''); repo=r.get('repo','')
+    d=os.path.join(root,'snapshots',host,owner,repo,stem+'.delta.tsv')
+    if not os.path.isfile(d): return '<span class="mut">kein Delta</span>'
+    lines=open(d,encoding='utf-8',errors='replace').read().splitlines()[1:]
+    adds=sum(1 for l in lines if '\t+\t' in l or '\t+REF\t' in l)
+    rems=sum(1 for l in lines if '\t-\t' in l or '\t-REF\t' in l)
+    samples=[]
+    for l in lines:
+        if '\t+\t' in l:
+            parts=l.split('\t')
+            samples.append(parts[4] if len(parts)>4 else parts[1])
+        if len(samples)>=3: break
+    txt=' '.join(samples)
+    return f'<span class="delta"><span class="add">+{adds}</span> <span class="rem">-{rems}</span> {e(txt[:100])}</span>'
+rows_html=''
+for r in rows:
+    rows_html+='<tr>'+f'<td class="mut">{e(r.get("timestamp",""))}</td><td>{e(r.get("host",""))}</td><td>{e(r.get("owner",""))}</td><td>{e(r.get("repo",""))}</td><td>{badge(r.get("status",""))}</td><td class="mut">{e(r.get("fingerprint",""))[:16]}</td><td>{e(r.get("size_bytes",""))}</td><td>{link_file(r.get("snapshot",""))}</td><td>{delta_cell(r)}</td><td class="mut">{e(r.get("detail",""))[:160]}</td>'+'</tr>'
 with open(os.path.join(root,'index.html'),'w',encoding='utf-8') as f:
-    f.write(f'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Archive</title><style>{style}</style></head><body><header><h1>Repo Archive</h1><p class="mut">{e(datetime.datetime.now().isoformat(timespec="seconds"))} &middot; {len(rows)} Status &middot; {len(probs)} Probleme</p></header><div class="wrap"><input id="q" placeholder="Suche..."><h2>Status</h2><table><thead><tr><th>Zeit</th><th>Host</th><th>Owner</th><th>Repo</th><th>Status</th><th>Fingerprint</th><th>Bytes</th><th>Snapshot</th><th>Detail</th></tr></thead><tbody id="s">{rows_html}</tbody></table><h2>Probleme</h2><table><thead><tr><th>Zeit</th><th>Level</th><th>Host</th><th>Owner</th><th>Repo</th><th>Detail</th></tr></thead><tbody id="p">{prs}</tbody></table></div><script>const q=document.getElementById("q");q.addEventListener("input",()=>{{const v=q.value.toLowerCase();document.querySelectorAll("#s tr,#p tr").forEach(r=>r.style.display=r.textContent.toLowerCase().includes(v)?"":"none")}})</script></body></html>''')
+    f.write(f'''<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Repo Archive v{version} — larp</title><style>{style}</style></head><body><header><h1><span>REPO//ARCHIVE</span> <span class="ver">v{version}</span></h1><p class="mut">larp &middot; {e(datetime.datetime.now().isoformat(timespec="seconds"))} &middot; {len(rows)} Status &middot; {len(probs)} Probleme</p></header><div class="wrap"><input id="q" placeholder="Suche: Repo, Host, Commit, Fehler..."><div class="chip">mirror theme</div><div class="chip">delta-highlights</div><div class="chip">v{version}</div><h2>Status &amp; Highlights</h2><table><thead><tr><th>Zeit</th><th>Host</th><th>Owner</th><th>Repo</th><th>Status</th><th>Fingerprint</th><th>Bytes</th><th>Snapshot</th><th>Delta/Commits</th><th>Detail</th></tr></thead><tbody id="s">{rows_html}</tbody></table><h2>Probleme</h2><table><thead><tr><th>Zeit</th><th>Level</th><th>Host</th><th>Owner</th><th>Repo</th><th>Detail</th></tr></thead><tbody id="p">{prs}</tbody></table></div><script>const q=document.getElementById("q");q.addEventListener("input",()=>{{const v=q.value.toLowerCase();document.querySelectorAll("#s tr,#p tr").forEach(r=>r.style.display=r.textContent.toLowerCase().includes(v)?"":"none")}})</script></body></html>''')
 PY
 }
 
@@ -467,7 +569,7 @@ run_pipeline() {
   local list="$1" count spec
   mapfile -t SPECS < <(read_repos "$list")
   count="${#SPECS[@]}"
-  log "Repos: $count (mode=$MODE, jobs=$JOBS)"
+  log "Repo Archive v$VERSION (larp) — Repos: $count (mode=$MODE, jobs=$JOBS)"
   if [[ $JOBS -gt 1 ]]; then
     export -f archive_one parse_url repo_dir_for git_env classify_error sleep_backoff get_fingerprint free_gb make_snapshot history_last_fp history_append snapshot_keep_one_per_bucket invoke_retention invoke_releases log clean_text escape_html format_size csv_append bump add_status add_problem
     export ROOT LOG MODE GIT_BIN SZ_BIN TOKEN ALLOW_PROMPT MAX_RETRIES LOW_SPEED_LIMIT LOW_SPEED_TIME MIN_FREE_GB HOURLY_KEEP DAILY_KEEP WEEKLY_KEEP MONTHLY_KEEP QUIET HAD_PROBLEM OK_COUNT SKIP_COUNT WARN_COUNT FAIL_COUNT
